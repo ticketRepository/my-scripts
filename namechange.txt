@@ -1,0 +1,346 @@
+// ==UserScript==
+// @name         テレ朝チケット 姓名切り替え
+// @version      2.0
+// @description  双击「登録情報変更」标题，自定义页面上显示的姓名（只改本机显示，不提交）
+// @author       老师
+// @match        https://account.tv-asahi.co.jp/*
+// @match        https://ticket.tv-asahi.co.jp/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @run-at       document-start
+// @noframes
+// ==/UserScript==
+/*
+ * 参照已验证可用的 LivePocket 姓名切换脚本骨架重写（v2.0）：
+ *   - @run-at document-start、@noframes、只声明 3 个 GM grant（GM_getValue /
+ *     GM_setValue / GM_registerMenuCommand）—— 与可用脚本完全一致，不多加 grant。
+ *   - 触发：原生 dblclick 直接绑在「登録情報変更 / マイページ / MY PAGE」标题元素上，
+ *     MutationObserver + rAF 反复补绑，元素晚出现也能挂上。
+ *     另加：长按标题、两次 touchend、右下角常驻小圆点、Stay 菜单，四个兜底入口。
+ *   - 改的是本机 DOM：表单 input 的显示值 + 票面的姓名行，票号原样保留。
+ *     表单 submit 时自动还原原值，避免把假名字真的提交出去。
+ *   - account.tv-asahi.co.jp 与 ticket.tv-asahi.co.jp 不同源，配置优先走
+ *     GM_setValue（Stay 扩展存储，跨子域共享，不发请求），localStorage 作回退。
+ *
+ * 实测真实页面（2026-11-27/28，登录后抓）：
+ *   登录情报变更 : https://account.tv-asahi.co.jp/ ... 「登録情報変更」黑底标题
+ *                   お名前：瀬戸口 / 心月　ふりがな：せとぐち / みつき
+ *                   ※下のお名前は一度登録すると変更できません
+ *   MY PAGE      : https://ticket.tv-asahi.co.jp/tp/member/mypage
+ *                   <h2 class="h2-ttl-second"><span>MY PAGE</span>マイページ</h2>
+ *   票面         : <div class="ticket_info_container">
+ *                    <span style="font-size:54%">■4942779540e8　■瀬戸口 心月（せとぐち みつき）</span>
+ *                   页面用 html2canvas 截 .ticket-inner 生成图片，DOM 改完下载图里名字也是新的。
+ */
+(function () {
+  'use strict';
+
+  // ==================== Constants ====================
+  const DATA_KEY = 'ta_display_data';
+  const PANEL_ID = 'ta-panel';
+  const FAB_ID = 'ta-fab';
+  const UI_FLAG = 'data-ta-ui';
+  const RE_TICKET = /(■[0-9A-Za-z]+[\s\u3000]+)■([^（(]*?)[（(]([^）)]*?)[）)]/;
+  const TITLE_RE = /登録情報変更|ログイン情報|会員情報変更|マイページ|MY PAGE/;
+  const EMPTY = { sei: '', mei: '', kanaSei: '', kanaMei: '' };
+
+  // ==================== Storage ====================
+  function gmGet(k, d) {
+    try { if (typeof GM_getValue === 'function') return GM_getValue(k, d); } catch (e) {}
+    return d;
+  }
+  function gmSet(k, v) {
+    try { if (typeof GM_setValue === 'function') GM_setValue(k, v); } catch (e) {}
+  }
+  function readData() {
+    let raw = '';
+    try { raw = gmGet(DATA_KEY, '') || localStorage.getItem(DATA_KEY) || ''; } catch (e) {}
+    try { if (raw) return Object.assign({}, EMPTY, JSON.parse(raw)); } catch (e) {}
+    return Object.assign({}, EMPTY);
+  }
+  function writeData(d) {
+    const s = JSON.stringify(d);
+    try { localStorage.setItem(DATA_KEY, s); } catch (e) {}
+    gmSet(DATA_KEY, s);
+  }
+  function clearData() {
+    try { localStorage.removeItem(DATA_KEY); } catch (e) {}
+    gmSet(DATA_KEY, '');
+  }
+  const hasData = (d) => !!(d.sei || d.mei || d.kanaSei || d.kanaMei);
+
+  // ==================== Helpers ====================
+  function isUI(el) {
+    return !!(el && el.closest && el.closest('[' + UI_FLAG + ']'));
+  }
+  function escapeHtml(t) {
+    const d = document.createElement('div');
+    d.textContent = t == null ? '' : String(t);
+    return d.innerHTML;
+  }
+  function joinName(a, b) {
+    return [a, b].filter(Boolean).join(' ');
+  }
+
+  // 找出显示姓名的四个输入框：短日文、排除邮箱/数字/英文，按页面顺序取前 4 个
+  function nameInputs() {
+    const out = [];
+    const els = document.querySelectorAll('input[type="text"], input:not([type])');
+    for (const el of els) {
+      if (isUI(el)) continue;
+      const v = (el.value || '').trim();
+      if (!v || v.length > 14) continue;
+      if (/[@0-9a-zA-Z]/.test(v)) continue;
+      if (!/[\u3040-\u30ff\u4e00-\u9fff]/.test(v)) continue;
+      out.push(el);
+    }
+    return out.slice(0, 4);
+  }
+
+  // ==================== Form Guard ====================
+  // 提交表单时把显示值还原成原值，避免把假名字真的写进账号
+  function guardForm(el) {
+    const form = el.closest && el.closest('form');
+    if (!form || form.hasAttribute('data-ta-guard')) return;
+    form.setAttribute('data-ta-guard', '1');
+    form.addEventListener('submit', function () {
+      form.querySelectorAll('[data-ta-original]').forEach(function (x) {
+        x.value = x.getAttribute('data-ta-original');
+      });
+    }, true);
+  }
+
+  // ==================== Restore ====================
+  function restoreAll() {
+    document.querySelectorAll('[data-ta-original]').forEach(function (el) {
+      const o = el.getAttribute('data-ta-original');
+      if (el.tagName === 'INPUT') {
+        el.value = o;
+      } else {
+        const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const n = tw.nextNode();
+        if (n) n.nodeValue = o;
+      }
+      el.removeAttribute('data-ta-original');
+      el.removeAttribute('data-ta-replaced');
+    });
+  }
+
+  // ==================== Apply ====================
+  function applyTicket(d) {
+    const box = document.querySelector('.ticket_info_container');
+    if (!box) return;
+    const tw = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = tw.nextNode())) {
+      const v = n.nodeValue;
+      const m = RE_TICKET.exec(v);
+      if (!m) continue;
+      const p = n.parentElement;
+      if (!p || isUI(p)) continue;
+      if (!p.hasAttribute('data-ta-original')) p.setAttribute('data-ta-original', v);
+      const nm = joinName(d.sei, d.mei) || m[2];
+      const kn = joinName(d.kanaSei, d.kanaMei) || m[3];
+      const out = v.replace(RE_TICKET, function (all, code) {
+        return code + '■' + nm + '（' + kn + '）';
+      });
+      if (out !== v) n.nodeValue = out;
+      p.setAttribute('data-ta-replaced', '1');
+      break;                       // 一页只认第一处票面行
+    }
+  }
+
+  function applyForm(d) {
+    const vals = [d.sei, d.mei, d.kanaSei, d.kanaMei];
+    nameInputs().forEach(function (el, i) {
+      if (!el.hasAttribute('data-ta-original')) el.setAttribute('data-ta-original', el.value);
+      if (vals[i]) el.value = vals[i];
+      el.setAttribute('data-ta-replaced', '1');
+      guardForm(el);
+    });
+  }
+
+  function applyAll() {
+    const d = readData();
+    if (!hasData(d)) return;
+    applyTicket(d);
+    applyForm(d);
+  }
+
+  // ==================== Settings Panel ====================
+  function showPanel() {
+    if (!document.body) return;
+    const existing = document.getElementById(PANEL_ID);
+    if (existing) existing.remove();
+
+    const d = readData();
+    const panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    panel.setAttribute(UI_FLAG, '');
+
+    const field = function (label, key, ph) {
+      return '<div style="margin-bottom:10px">' +
+        '<label style="display:block;font-size:12px;font-weight:600;color:#666;margin-bottom:5px">' + label + '</label>' +
+        '<input type="text" class="ta-input" data-key="' + key + '" value="' + escapeHtml(d[key] || '') + '"' +
+        ' placeholder="' + ph + '" style="width:100%;padding:9px 10px;border:1px solid #d8dee4;' +
+        'border-radius:8px;font-size:16px;box-sizing:border-box;color:#1f2328;background:#fff">' +
+        '</div>';
+    };
+
+    panel.innerHTML =
+      '<div id="ta-bg" style="position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2147483000"></div>' +
+      '<div style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(330px,calc(100vw - 32px));' +
+      'max-height:86vh;overflow:auto;box-sizing:border-box;background:#fff;border-radius:14px;padding:18px;' +
+      'z-index:2147483001;box-shadow:0 20px 60px rgba(0,0,0,.35);' +
+      'font:14px/1.5 system-ui,-apple-system,"Microsoft YaHei",sans-serif;color:#1f2328">' +
+      '<div style="text-align:center;margin-bottom:6px">' +
+      '<h3 style="margin:0 0 4px;font-size:18px">改名字</h3>' +
+      '<div style="font-size:11px;color:#6b7280">只改本机显示 · 票号保持不变 · 不会提交</div>' +
+      '</div>' +
+      '<div style="background:#f6f8fa;border:1px solid #e5e9ed;border-radius:8px;padding:10px;margin:12px 0">' +
+      field('姓', 'sei', '例：佐藤') +
+      field('名', 'mei', '例：花子') +
+      field('ふりがな（姓）', 'kanaSei', '例：さとう') +
+      field('ふりがな（名）', 'kanaMei', '例：はなこ') +
+      '<div style="font-size:11px;color:#6b7280">留空 = 保持原样</div>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;margin-top:14px">' +
+      '<button id="ta-save" style="flex:1;min-height:42px;background:#0969da;color:#fff;border:none;' +
+      'border-radius:8px;font-size:14px;font-weight:600">保存</button>' +
+      '<button id="ta-cancel" style="flex:1;min-height:42px;background:#f1f3f5;color:#1f2328;border:1px solid #d8dee4;' +
+      'border-radius:8px;font-size:14px">取消</button>' +
+      '</div>' +
+      '<button id="ta-reset" style="width:100%;margin-top:8px;min-height:36px;background:transparent;' +
+      'color:#6b7280;border:none;font-size:12px">清空并还原原始显示</button>' +
+      '<div style="font-size:10px;color:#9ca3af;margin-top:8px;word-break:break-all">' +
+      'v2.0 · ' + escapeHtml(location.hostname) + ' · 双击标题 / 长按 / Stay 菜单 / 右下角圆点可再打开' +
+      '</div>' +
+      '</div>';
+
+    document.body.appendChild(panel);
+
+    document.getElementById('ta-bg').addEventListener('click', function () { panel.remove(); });
+    document.getElementById('ta-cancel').addEventListener('click', function () { panel.remove(); });
+
+    document.getElementById('ta-save').addEventListener('click', function () {
+      const nd = Object.assign({}, EMPTY);
+      panel.querySelectorAll('.ta-input').forEach(function (inp) {
+        nd[inp.getAttribute('data-key')] = inp.value.trim();
+      });
+      writeData(nd);
+      restoreAll();       // 先还原，再用新配置重新替换，保证 data-ta-original 永远是真原值
+      applyAll();
+      panel.remove();
+    });
+
+    document.getElementById('ta-reset').addEventListener('click', function () {
+      clearData();
+      restoreAll();
+      panel.remove();
+    });
+  }
+
+  // ==================== Trigger: dblclick on title ====================
+  function findTitles() {
+    const res = [];
+    const all = document.querySelectorAll('h1,h2,h3,h4,div,span,p,dt,dd,li');
+    for (const el of all) {
+      if (isUI(el)) continue;
+      const t = (el.textContent || '').trim();
+      if (!t || t.length > 30 || !TITLE_RE.test(t)) continue;
+      let innerHit = false;
+      for (const c of el.children) {
+        const ct = (c.textContent || '').trim();
+        if (ct && ct.length <= 30 && TITLE_RE.test(ct)) { innerHit = true; break; }
+      }
+      if (innerHit) continue;        // 绑最内层那个，避免父子重复绑
+      res.push(el);
+    }
+    return res;
+  }
+
+  function initDblClick() {
+    findTitles().forEach(function (el) {
+      if (el.hasAttribute('data-ta-dbl')) return;
+      el.setAttribute('data-ta-dbl', '1');
+      el.style.cursor = 'pointer';
+      el.style.touchAction = 'manipulation';      // 禁 iOS 双击缩放
+      el.style.webkitUserSelect = 'none';
+      el.style.userSelect = 'none';
+      el.style.webkitTouchCallout = 'none';
+      el.title = '双击打开姓名设置';
+
+      // 1) 原生 dblclick（与 LivePocket 脚本一致，iOS Safari 上已验证可用）
+      el.addEventListener('dblclick', function (e) { e.preventDefault(); showPanel(); });
+
+      // 2) 两次 touchend 兜底
+      let last = 0;
+      el.addEventListener('touchend', function (e) {
+        const now = Date.now();
+        if (now - last < 500) { e.preventDefault(); last = 0; showPanel(); }
+        else last = now;
+      });
+
+      // 3) 长按 600ms 兜底
+      let timer = null;
+      el.addEventListener('touchstart', function () {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(function () { timer = null; showPanel(); }, 600);
+      });
+      ['touchend', 'touchmove', 'touchcancel'].forEach(function (ev) {
+        el.addEventListener(ev, function () { if (timer) { clearTimeout(timer); timer = null; } });
+      });
+    });
+  }
+
+  // 右下角常驻小圆点：不依赖任何手势，一定能点到
+  function initFab() {
+    if (!document.body || document.getElementById(FAB_ID)) return;
+    const b = document.createElement('div');
+    b.id = FAB_ID;
+    b.setAttribute(UI_FLAG, '');
+    b.textContent = '改';
+    b.style.cssText = 'position:fixed;right:10px;bottom:78px;z-index:2147482000;' +
+      'width:30px;height:30px;line-height:30px;text-align:center;border-radius:50%;' +
+      'background:rgba(9,105,218,.5);color:#fff;font:13px/30px system-ui,sans-serif;' +
+      'box-shadow:0 2px 8px rgba(0,0,0,.2);-webkit-tap-highlight-color:transparent';
+    b.addEventListener('click', function (e) { e.preventDefault(); showPanel(); });
+    document.body.appendChild(b);
+  }
+
+  // ==================== Main ====================
+  let started = false;
+  function tick() {
+    initDblClick();
+    initFab();
+    applyAll();
+  }
+  function start() {
+    if (started) return;
+    started = true;
+    tick();
+    let rid = null;
+    new MutationObserver(function () {
+      if (rid) cancelAnimationFrame(rid);
+      rid = requestAnimationFrame(function () { tick(); rid = null; });
+    }).observe(document.documentElement || document, {
+      childList: true, characterData: true, subtree: true
+    });
+  }
+
+  try {
+    if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('改名字 / 姓名設定', function () { showPanel(); });
+    }
+  } catch (e) {}
+
+  const loop = function () {
+    if (!document.body) { requestAnimationFrame(loop); return; }
+    start();
+  };
+  loop();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', loop);
+  }
+})();
